@@ -143,6 +143,25 @@ describe("fusion per-model results", () => {
     expect(text).toContain('"content":"fu"');
   });
 
+  it("never splits a surrogate pair at the held-back tail boundary", async () => {
+    // The tail kept back is 11 code units. This chunk puts the emoji's high
+    // surrogate at index length-12 and its low surrogate at length-11, so a naive
+    // split separates the pair and both halves become U+FFFD.
+    const first = 'data: {"x":"hello 😀 world"}\n\n';
+    expect(first.charCodeAt(first.length - 12)).toBe(0xd83d);
+    const res = await handleFusionChat({
+      body: { ...body, stream: true },
+      models: ["p/a", "p/b"],
+      judgeModel: "p/j",
+      comboName: "fuse",
+      log: quietLog,
+      handleSingleModel: async (_b, m) => (m === "p/j" ? sse([first, "data: [DONE]\n\n"]) : okJson(`from ${m}`)),
+    });
+    const text = await res.text();
+    expect(text).toContain("hello 😀 world");
+    expect(text).not.toContain("�");
+  });
+
   it("leaves a stream without [DONE] (Claude format) untouched apart from the header", async () => {
     const claude = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     const res = await handleFusionChat({

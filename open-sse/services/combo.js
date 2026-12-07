@@ -719,8 +719,13 @@ function injectBeforeDone(stream, payloadText) {
       // Hold back a tail in case the marker straddles a chunk boundary.
       const keep = MARK.length - 1;
       if (pending.length > keep) {
-        controller.enqueue(enc.encode(pending.slice(0, pending.length - keep)));
-        pending = pending.slice(pending.length - keep);
+        let cut = pending.length - keep;
+        // Never split a UTF-16 surrogate pair: encoding the halves separately
+        // turns a non-BMP character (e.g. an emoji) into two U+FFFD.
+        const c = pending.charCodeAt(cut - 1);
+        if (c >= 0xd800 && c <= 0xdbff) cut--;
+        if (cut > 0) controller.enqueue(enc.encode(pending.slice(0, cut)));
+        pending = pending.slice(cut);
       }
     },
     flush(controller) {
