@@ -666,6 +666,108 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs })
   });
 }
 
+// --- Fusion transparency -------------------------------------------------
+// Every fusion response carries an explicit per-model record of what each
+// queried model (panel members + judge) actually did, so inconsistent output
+// can be traced to a specific member instead of guessed at.
+//   - JSON responses (incl. errors): top-level `fusion` field.
+//   - OpenAI-style SSE: one extra chunk (`choices: []`, like a usage chunk)
+//     carrying `fusion`, injected just before `data: [DONE]`.
+//   - Always: `X-Fusion-Summary` header (status/latency only, no content).
+
+async function readErrorMessage(res) {
+  try {
+    const text = await res.clone().text();
+    try {
+      const j = JSON.parse(text);
+      const m = j?.error?.message ?? j?.message ?? j?.error;
+      if (typeof m === "string" && m) return m.slice(0, 1000);
+    } catch { /* not JSON */ }
+    return text.slice(0, 1000) || null;
+  } catch {
+    return null;
+  }
+}
+
+function summaryHeader(meta) {
+  const brief = {
+    mode: meta.mode,
+    judge: meta.judge ? { model: meta.judge.model, status: meta.judge.status, httpStatus: meta.judge.httpStatus } : null,
+    panel: meta.panel.map((p) => ({ model: p.model, status: p.status, httpStatus: p.httpStatus, latencyMs: p.latencyMs })),
+  };
+  // Header values must be ByteStrings — drop anything non-ASCII.
+  return JSON.stringify(brief).replace(/[^\x20-\x7e]/g, "");
+}
+
+function injectBeforeDone(stream, payloadText) {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const MARK = "data: [DONE]";
+  let pending = "";
+  let injected = false;
+  return stream.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      if (injected) { controller.enqueue(chunk); return; }
+      pending += dec.decode(chunk, { stream: true });
+      const idx = pending.indexOf(MARK);
+      if (idx !== -1) {
+        injected = true;
+        controller.enqueue(enc.encode(pending.slice(0, idx) + payloadText + pending.slice(idx)));
+        pending = "";
+        return;
+      }
+      // Hold back a tail in case the marker straddles a chunk boundary.
+      const keep = MARK.length - 1;
+      if (pending.length > keep) {
+        controller.enqueue(enc.encode(pending.slice(0, pending.length - keep)));
+        pending = pending.slice(pending.length - keep);
+      }
+    },
+    flush(controller) {
+      pending += dec.decode();
+      if (pending) controller.enqueue(enc.encode(pending));
+    },
+  }));
+}
+
+async function attachFusionMeta(res, meta) {
+  const headers = new Headers(res.headers);
+  headers.set("X-Fusion-Summary", summaryHeader(meta));
+  const ct = headers.get("content-type") || "";
+
+  if (ct.includes("text/event-stream") && res.body) {
+    const chunk = {
+      id: "fusion-meta",
+      object: "chat.completion.chunk",
+      created: Math.floor(Date.now() / 1000),
+      model: meta.judge?.model || meta.combo,
+      choices: [],
+      fusion: meta,
+    };
+    headers.delete("content-length");
+    return new Response(injectBeforeDone(res.body, `data: ${JSON.stringify(chunk)}\n\n`), {
+      status: res.status, statusText: res.statusText, headers,
+    });
+  }
+
+  if (ct.includes("json")) {
+    try {
+      const json = await res.json();
+      if (json && typeof json === "object" && !Array.isArray(json)) {
+        headers.delete("content-length");
+        return new Response(JSON.stringify({ ...json, fusion: meta }), {
+          status: res.status, statusText: res.statusText, headers,
+        });
+      }
+      return new Response(JSON.stringify(json), { status: res.status, statusText: res.statusText, headers });
+    } catch {
+      // Body unreadable as JSON — fall through with header only.
+    }
+  }
+
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 /**
  * Handle a fusion combo: fan the prompt out to every panel model in parallel,
  * then a judge model synthesizes one final answer from all panel responses.
@@ -674,6 +776,7 @@ function collectPanel(calls, { minPanel, stragglerGraceMs, panelHardTimeoutMs })
  * the client's original stream flag + tools.
  *
  * Degrades gracefully: 0 panel answers -> 503, exactly 1 -> return it directly.
+ * Every outcome carries per-model results (see attachFusionMeta).
  */
 export async function handleFusionChat({ body, models, handleSingleModel, log, comboName, judgeModel, tuning }) {
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
@@ -700,48 +803,109 @@ export async function handleFusionChat({ body, models, handleSingleModel, log, c
   const { tools, tool_choice, stream_options, ...rest } = body;
   const panelBody = { ...rest, stream: false };
   const t0 = Date.now();
-  const calls = panel.map((m) => withTimeout(handleSingleModel(panelBody, m), cfg.panelHardTimeoutMs));
+  const latency = new Array(panel.length).fill(null);
+  const calls = panel.map((m, i) => withTimeout(handleSingleModel(panelBody, m), cfg.panelHardTimeoutMs)
+    .then((v) => { latency[i] = Date.now() - t0; return v; }));
   const settled = await collectPanel(calls, { ...cfg, minPanel });
-  log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
+  const fanOutMs = Date.now() - t0;
+  log.info("FUSION", `fan-out collected in ${fanOutMs}ms`);
 
-  // 2. Collect successful answers.
+  // 2. Collect successful answers, recording an explicit result for every member.
   const answers = [];
+  const results = [];
   for (let i = 0; i < settled.length; i++) {
     const res = settled[i];
     const model = panel[i];
-    if (!res) { log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`); continue; }
-    if (res.__timeout) { log.warn("FUSION", `Panel ${model} timed out`); continue; }
-    if (res.__error) { log.warn("FUSION", `Panel ${model} threw`, { error: res.__error?.message || String(res.__error) }); continue; }
-    if (!res.ok) { log.warn("FUSION", `Panel ${model} failed`, { status: res.status }); continue; }
+    const rec = { model, status: null, httpStatus: null, latencyMs: latency[i], chars: 0, content: null, error: null };
+    results.push(rec);
+    if (!res) {
+      rec.status = "dropped";
+      rec.error = `still running after quorum grace / hard timeout (${fanOutMs}ms)`;
+      log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`);
+      continue;
+    }
+    if (res.__timeout) {
+      rec.status = "timeout";
+      rec.error = `no response within ${cfg.panelHardTimeoutMs}ms`;
+      log.warn("FUSION", `Panel ${model} timed out`);
+      continue;
+    }
+    if (res.__error) {
+      rec.status = "error";
+      rec.error = res.__error?.message || String(res.__error);
+      log.warn("FUSION", `Panel ${model} threw`, { error: rec.error });
+      continue;
+    }
+    rec.httpStatus = res.status;
+    if (!res.ok) {
+      rec.status = "failed";
+      rec.error = await readErrorMessage(res);
+      log.warn("FUSION", `Panel ${model} failed`, { status: res.status });
+      continue;
+    }
     try {
       const json = await res.clone().json();
       const text = extractPanelText(json);
       if (text) {
+        rec.status = "ok";
+        rec.chars = text.length;
+        rec.content = text;
         answers.push({ model, text });
         log.info("FUSION", `Panel ${model} ok (${text.length} chars)`);
       } else {
+        rec.status = "empty";
+        rec.error = "2xx response with no assistant text";
         log.warn("FUSION", `Panel ${model} returned empty content`);
       }
     } catch (e) {
-      log.warn("FUSION", `Panel ${model} unparseable`, { error: e.message || String(e) });
+      rec.status = "unparseable";
+      rec.error = e.message || String(e);
+      log.warn("FUSION", `Panel ${model} unparseable`, { error: rec.error });
     }
   }
+
+  const meta = {
+    strategy: "fusion",
+    combo: comboName,
+    mode: null,
+    quorum: minPanel,
+    fanOutMs,
+    panel: results,
+    judge: null,
+  };
 
   // 3. Degrade gracefully when the panel is too thin to fuse.
   if (answers.length === 0) {
     log.warn("FUSION", "All panel models failed");
+    meta.mode = "none";
     return new Response(
-      JSON.stringify({ error: { message: "All fusion panel models failed" } }),
-      { status: 503, headers: { "Content-Type": "application/json" } }
+      JSON.stringify({ error: { message: "All fusion panel models failed" }, fusion: meta }),
+      { status: 503, headers: { "Content-Type": "application/json", "X-Fusion-Summary": summaryHeader(meta) } }
     );
   }
   if (answers.length === 1) {
     log.info("FUSION", `Only ${answers[0].model} succeeded — answering directly (no fusion)`);
-    return handleSingleModel(body, answers[0].model);
+    meta.mode = "single";
+    const tj = Date.now();
+    const res = await handleSingleModel(body, answers[0].model);
+    meta.judge = {
+      model: answers[0].model, role: "direct", status: res.ok ? "ok" : "failed",
+      httpStatus: res.status, latencyMs: Date.now() - tj, error: res.ok ? null : await readErrorMessage(res),
+    };
+    return attachFusionMeta(res, meta);
   }
 
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
+  meta.mode = "fused";
   const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
   log.info("FUSION", `Judging ${answers.length} answers with ${judge}`);
-  return handleSingleModel(judgeBody, judge);
+  const tj = Date.now();
+  const res = await handleSingleModel(judgeBody, judge);
+  // For streams, latencyMs is time to response headers, not to the last token.
+  meta.judge = {
+    model: judge, role: "judge", status: res.ok ? "ok" : "failed",
+    httpStatus: res.status, latencyMs: Date.now() - tj, error: res.ok ? null : await readErrorMessage(res),
+  };
+  if (!res.ok) log.warn("FUSION", `Judge ${judge} failed`, { status: res.status });
+  return attachFusionMeta(res, meta);
 }
